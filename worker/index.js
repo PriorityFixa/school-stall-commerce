@@ -4,6 +4,7 @@
  * ============================================================
  *
  * Required KV binding : STALL_DATA
+ * Durable Object      : PIN_GUARD (set up by wrangler.toml; limits PIN guessing)
  * Required secrets    : STALL_ADMIN_PIN    (full admin access)
  *                       STALL_PAYMENT_PIN  (seller access: cash orders and
  *                                           later payments only)
@@ -83,6 +84,76 @@ function getRole(request, env) {
   return null;
 }
 
+/* ============================================================
+   PIN GUESSING LIMIT
+   After 10 wrong PINs in 15 minutes, a connection must wait.
+   While it waits, even the right PIN is refused.
+============================================================ */
+
+const MAX_WRONG_PINS = 10;
+const WRONG_PIN_WINDOW_MS = 15 * 60 * 1000;
+
+// Keeps the times of recent wrong PINs for one connection.
+export class PinGuard {
+  constructor(state) {
+    this.storage = state.storage;
+  }
+
+  async fetch(request) {
+    const { correct } = await request.json();
+    const now = Date.now();
+    const wrong = ((await this.storage.get("wrong")) || [])
+      .filter(time => time > now - WRONG_PIN_WINDOW_MS);
+
+    if (wrong.length >= MAX_WRONG_PINS) {
+      return Response.json({ allowed: false });
+    }
+
+    if (!correct) {
+      wrong.push(now);
+      await this.storage.put("wrong", wrong);
+      await this.storage.setAlarm(now + WRONG_PIN_WINDOW_MS);
+    }
+
+    return Response.json({ allowed: true });
+  }
+
+  async alarm() {
+    await this.storage.deleteAll();
+  }
+}
+
+// One home IPv6 connection has many addresses, so count its first four groups.
+function connectionKey(ip) {
+  if (!ip.includes(":")) return ip;
+  const [head, tail = ""] = ip.toLowerCase().split("::");
+  const start = head ? head.split(":") : [];
+  const end = tail ? tail.split(":") : [];
+  const gap = ip.includes("::") ? Math.max(0, 8 - start.length - end.length) : 0;
+  return [...start, ...Array(gap).fill("0"), ...end]
+    .slice(0, 4)
+    .map(group => group.replace(/^0+(?=.)/, ""))
+    .join(":");
+}
+
+async function pinAttemptAllowed(request, env, role) {
+  if (!(request.headers.get("X-Stall-Pin") || "").trim()) return true;
+
+  if (!env.PIN_GUARD) {
+    console.warn("PIN_GUARD is missing: PIN guessing is not limited. Deploy with wrangler.toml.");
+    return true;
+  }
+
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const guard = env.PIN_GUARD.get(env.PIN_GUARD.idFromName(connectionKey(ip)));
+  const response = await guard.fetch("https://pin-guard/check", {
+    method: "POST",
+    body: JSON.stringify({ correct: role !== null })
+  });
+
+  return (await response.json()).allowed;
+}
+
 function requiredAccess(method, path) {
   if (method === "GET" && (path === "/" || path === "/api/health" || path === "/api/products/public")) {
     return "public";
@@ -124,6 +195,10 @@ export default {
 
       const access = requiredAccess(method, path);
       const role = getRole(request, env);
+
+      if (!(await pinAttemptAllowed(request, env, role))) {
+        return errorResponse("Too many wrong PINs. Wait 15 minutes and try again.", 429);
+      }
 
       if (access === "admin") {
         if (!env.STALL_ADMIN_PIN) {

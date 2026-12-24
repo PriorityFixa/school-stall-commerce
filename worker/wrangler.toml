@@ -9,3 +9,12 @@ id = "f4aae12de6ec4436b194ff046ce6f37d"
 [[kv_namespaces]]
 binding = "STALL_SEQUENCES"
 id = "c6658e4528364a9f94ef90b922060358"
+
+# Limits PIN guessing. Cloudflare creates this on the next deploy.
+[[durable_objects.bindings]]
+name = "PIN_GUARD"
+class_name = "PinGuard"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PinGuard"]
